@@ -419,16 +419,16 @@ class ApplyModal(d.ui.Modal, title="Private application"):
     def __init__(self, *, interest="", availability=""):
         super().__init__()
         self.interest = d.ui.TextInput(
-            label="Interests",
-            placeholder="Ships, roles, playstyle",
+            label="RSI, experience & role interests",
+            placeholder="RSI; experience; division/role; skills/ships; why NIDC; training, feedback & following an op lead.",
             style=d.TextStyle.paragraph,
             max_length=1200,
             default=interest or None,
         )
         self.availability = d.ui.TextInput(
             label="Availability (optional)",
-            placeholder="Days/times and timezone",
-            style=d.TextStyle.short,
+            placeholder="Time zone; usual play times; weekly availability; working microphone?",
+            style=d.TextStyle.paragraph,
             max_length=200,
             required=False,
             default=availability or None,

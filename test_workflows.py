@@ -550,6 +550,15 @@ class IntakePanels(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(i.response.modal)
         self.assertIn("server", (i.response.message or "").lower())
 
+    async def test_application_copy(self):
+        modal=ops.ApplyModal()
+        self.assertIn("RSI",modal.interest.label)
+        self.assertIn("feedback",modal.interest.placeholder)
+        self.assertIn("microphone",modal.availability.placeholder)
+        self.assertLessEqual(len(modal.interest.placeholder),100)
+        self.assertLessEqual(len(modal.availability.placeholder),100)
+        self.assertEqual(modal.availability.style,ops.d.TextStyle.paragraph)
+
     async def test_apply_modal_submits_private_ticket(self):
         g, ch, _, owner = setup(f"nidc:apply:{OWNER}")
         i = Interaction(g, owner, ch)
