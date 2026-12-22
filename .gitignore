@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+*.env
+*.token
+server.json
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+.ruff_cache/
