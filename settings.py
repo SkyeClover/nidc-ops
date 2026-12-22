@@ -26,7 +26,14 @@ def validate(data, live=False):
         codes[m[1]] = key
     if not {"IC", "EC"} <= codes.keys():
         raise ValueError("IC and EC required")
-    ids = [*ranks, *p.values(), data["loa"], *channels.values(), *certs]
+    ids = [
+        *ranks,
+        *p.values(),
+        data["loa"],
+        *channels.values(),
+        *certs,
+        *([data["recruit"]] if "recruit" in data else []),
+    ]
     if len(set(ids)) != len(ids) or any(
         type(i) != int or not 0 < i < 2**64 or (live and len(str(i)) < 17) for i in ids
     ):

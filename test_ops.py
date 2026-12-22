@@ -4,6 +4,7 @@ from ops import (
     CERT,
     EC,
     GRANTABLE,
+    IC,
     PINGS,
     G,
     R,
@@ -52,6 +53,13 @@ class Policy(unittest.TestCase):
                 "loa",
                 "aar",
                 "notifications",
+                "claim",
+                "release",
+                "accept",
+                "decline",
+                "transcript",
+                "requestcert",
+                "schedule",
             },
         )
         self.assertFalse(tree.get_commands())
@@ -64,6 +72,11 @@ class Policy(unittest.TestCase):
         self.assertIn(R[7], staff("contract"))
         self.assertNotIn(R[6], staff("apply"))
         self.assertNotIn(R[1], staff("report"))
+        self.assertIn(IC, staff("certify"))
+        self.assertIn(EC, staff("certify"))
+        self.assertIn(R[7], staff("certify"))
+        self.assertNotIn(IC, staff("apply"))
+        self.assertFalse(can_cert({IC}))
         self.assertFalse(client.intents.message_content)
         self.assertFalse(client.intents.members)
 

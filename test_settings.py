@@ -24,3 +24,15 @@ class Config(unittest.TestCase):
     def test_example_not_live(self):
         with self.assertRaises(ValueError):
             validate(self.cfg, live=True)
+
+    def test_recruit_is_optional_and_distinct(self):
+        self.cfg.pop("recruit", None)
+        validate(self.cfg)
+        self.cfg["recruit"] = 118
+        validate(self.cfg)
+        self.cfg["recruit"] = self.cfg["ranks"][0]
+        with self.assertRaises(ValueError):
+            validate(self.cfg)
+        self.cfg["recruit"] = "118"
+        with self.assertRaises(ValueError):
+            validate(self.cfg)

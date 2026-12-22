@@ -1,10 +1,15 @@
 import asyncio
+import time
+from collections import OrderedDict, deque
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from io import BytesIO
 from typing import Literal
 
 import discord as d
 from discord import app_commands as ac
 
+import dispatch
 from settings import load
 
 CONFIG, CERT, CODES, G, APP, TOKEN = load(__name__ == "__main__")
@@ -13,8 +18,14 @@ R = dict(enumerate(CONFIG["ranks"], 1))
 EC, IC = CODES["EC"], CODES["IC"]
 LOA = CONFIG["loa"]
 PINGS = CONFIG["pings"]
+RECRUIT = CONFIG.get("recruit")
 GRANTABLE = set(CERT) - {EC, IC}
 LOG, AAR, BRIDGE = (CONFIG["channels"][n] for n in ("log", "aar", "bridge"))
+KINDS = ("apply", "contract", "report", "certify")
+SERVICES = ("escort", "combat", "medical", "logistics")
+MAX_MSGS = 500
+MAX_BYTES = 200_000
+MAX_LINE = 2000
 
 
 class Refuse(Exception):
@@ -22,11 +33,19 @@ class Refuse(Exception):
 
 
 def staff(kind):
-    return {R[k] for k in range(8 if kind == "report" else 7, 11)}
+    if kind == "report":
+        return {R[k] for k in range(8, 11)}
+    if kind == "certify":
+        return {R[k] for k in range(7, 11)} | {EC, IC}
+    return {R[k] for k in range(7, 11)}
 
 
 def can_cert(ids):
     return bool(ids & (staff("apply") | {EC}))
+
+
+def can_schedule(ids):
+    return bool(ids & (staff("apply") | {EC, IC}))
 
 
 def next_rank(actor, target):
@@ -47,6 +66,113 @@ def check(ok, msg="Not authorized for this action."):
         raise Refuse(msg)
 
 
+class Bucket:
+    """In-memory per-user rate limit with a bounded number of tracked users."""
+
+    def __init__(self, rate=3, per=60.0, max_users=2048):
+        self.rate = rate
+        self.per = per
+        self.max_users = max_users
+        self.hits = OrderedDict()
+
+    def allow(self, key, now=None):
+        now = time.monotonic() if now is None else now
+        hits = self.hits.get(key)
+        if hits is None:
+            hits = deque()
+        while hits and now - hits[0] >= self.per:
+            hits.popleft()
+        allowed = len(hits) < self.rate
+        if allowed:
+            hits.append(now)
+            self.hits[key] = hits
+            self.hits.move_to_end(key)
+            while len(self.hits) > self.max_users:
+                self.hits.popitem(last=False)
+        elif key in self.hits:
+            self.hits.move_to_end(key)
+        return allowed
+
+
+INTAKE_LIMIT = Bucket()
+
+
+@dataclass(frozen=True)
+class Ticket:
+    kind: str
+    owner: int
+    claim: int | None = None
+    decision: str | None = None
+    schedule: int | None = None
+    closed: bool = False
+
+
+def _member_id(value):
+    return (
+        int(value)
+        if isinstance(value, str) and value.isdecimal() and len(value) in range(17, 21)
+        else None
+    )
+
+
+def parse_topic(topic):
+    if not isinstance(topic, str):
+        return None
+    parts = topic.split(":")
+    closed = parts[:1] == ["closed"]
+    if closed:
+        parts = parts[1:]
+    if len(parts) < 3 or parts[0] != "nidc" or parts[1] not in KINDS:
+        return None
+    owner = _member_id(parts[2])
+    if owner is None:
+        return None
+    rest = parts[3:]
+    if len(rest) % 2:
+        return None
+    fields = {}
+    for key, value in zip(rest[::2], rest[1::2]):
+        if key in fields:
+            return None
+        fields[key] = value
+    if set(fields) - {"claim", "decision", "schedule"}:
+        return None
+    claim = _member_id(fields["claim"]) if "claim" in fields else None
+    if "claim" in fields and claim is None:
+        return None
+    decision = fields.get("decision")
+    if decision is not None and decision not in ("accept", "decline"):
+        return None
+    schedule = fields.get("schedule")
+    if schedule is not None:
+        if not schedule.isdecimal() or int(schedule) <= 0:
+            return None
+        schedule = int(schedule)
+    return Ticket(parts[1], owner, claim, decision, schedule, closed)
+
+
+def topic_for(t, **changes):
+    t = replace(t, **changes)
+    parts = ["nidc", t.kind, str(t.owner)]
+    if t.claim:
+        parts += ["claim", str(t.claim)]
+    if t.decision:
+        parts += ["decision", t.decision]
+    if t.schedule:
+        parts += ["schedule", str(t.schedule)]
+    return ("closed:" if t.closed else "") + ":".join(parts)
+
+
+def open_tickets(channels, kind, owner):
+    found = []
+    for c in channels:
+        t = parse_topic(getattr(c, "topic", None))
+        if t and not t.closed and t.kind == kind and t.owner == owner:
+            found.append(c)
+    return found
+
+
+
 def utc(s):
     try:
         t = datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=UTC)
@@ -63,6 +189,9 @@ class Bot(d.Client):
             "Dedicated application required.",
         )
         await self.fetch_guild(G)
+        self.add_view(DecisionView())
+        for kind in ("apply", "contract", "report", "certify"):
+            self.add_view(panel(kind))
         await tree.sync(guild=scope)
         synced = await tree.fetch_commands(guild=scope)
         check(
@@ -71,6 +200,9 @@ class Bot(d.Client):
             "Registration mismatch",
         )
         print("Verified command registration:", len(synced), flush=True)
+
+    async def on_message(self, message):
+        await dispatch.route(message, self.get_guild(G))
 
     async def on_ready(self):
         print("Gateway ready", flush=True)
@@ -85,21 +217,12 @@ class Tree(ac.CommandTree):
         return True
 
     async def on_error(self, i, error):
-        e = getattr(error, "original", error)
-        print("Command failed:", type(e).__name__, getattr(e, "code", None), flush=True)
-        msg = (
-            str(e)
-            if isinstance(e, Refuse)
-            else "Check cooldown, bot permissions and role order. Verify any partial action before retrying."
-        )
-        if i.response.is_done():
-            await i.edit_original_response(content=msg)
-        else:
-            await i.response.send_message(msg, ephemeral=True)
+        await fail(i, getattr(error, "original", error))
 
 
 client = Bot(
-    intents=d.Intents(guilds=True),
+    intents=d.Intents(guilds=True, dm_messages=True),
+    activity=d.Game("Star Citizen | DM for help"),
     max_messages=None,
     allowed_mentions=d.AllowedMentions.none(),
 )
@@ -118,6 +241,25 @@ def command(desc):
 
 async def reply(i, s):
     await i.edit_original_response(content=s)
+
+
+async def ensure(i):
+    if not i.response.is_done():
+        await i.response.defer(ephemeral=True, thinking=True)
+
+
+async def fail(i, e):
+    if not isinstance(e, Refuse):
+        print("Command failed:", type(e).__name__, getattr(e, "code", None), flush=True)
+    msg = (
+        str(e)
+        if isinstance(e, Refuse)
+        else "Check cooldown, bot permissions and role order. Verify any partial action before retrying."
+    )
+    if i.response.is_done():
+        await i.edit_original_response(content=msg)
+    else:
+        await i.response.send_message(msg, ephemeral=True)
 
 
 async def fresh(i):
@@ -149,12 +291,12 @@ def ticket_acl(g, who, kind):
     return acl
 
 
-async def ticket(i, kind, details):
+async def ticket(i, kind, details, note=""):
     g = i.guild
     tag = f"nidc:{kind}:{i.user.id}"
     async with lock:
         channels = await g.fetch_channels()
-        existing = next((c for c in channels if getattr(c, "topic", None) == tag), None)
+        existing = next(iter(open_tickets(channels, kind, i.user.id)), None)
         if existing:
             return await reply(i, f"Use your existing room {existing.mention}.")
         room = await g.create_text_channel(
@@ -172,9 +314,13 @@ async def ticket(i, kind, details):
             "Room permission mismatch; no details posted.",
         )
         await c.send(
-            f"**{kind.upper()}** • Submitted by {i.user.mention}\n{details}\n\nStaff: use `/close` to archive. Administrators can view this channel.",
+            f"**{kind.upper()}** • Submitted by {i.user.mention}\n{details}\n\n"
+            + (note or "Staff: `/claim` to take this, `/transcript` for an internal copy, "
+               "`/close` to archive. Administrators can view this channel."),
             suppress_embeds=True,
+            **({"view": DecisionView()} if kind == "apply" else {}),
         )
+    await dispatch.receipt(i.user, g.id, c.id, kind, False)
     await reply(
         i,
         f"Private room: {c.mention}. Staff and administrators can see your submission.",
@@ -200,22 +346,532 @@ async def report(i, details: ac.Range[str, 1, 1200]):
     await ticket(i, "report", details)
 
 
+def cert_name(code):
+    want = f"({str(code).strip().casefold()})"
+    return next((n for k, n in CERT.items() if k in GRANTABLE and n.casefold().endswith(want)), None)
+
+
+@command("Request a private certification assessment. EC, IC or R-07+ staff respond")
+async def requestcert(
+    i, certification: str, details: ac.Range[str, 0, 800] = ""
+):
+    await do_request_cert(i, certification, details)
+
+
+async def do_request_cert(i, certification, details=""):
+    name = cert_name(certification)
+    check(name, "Select a valid qualification code.")
+    body = f"Requested qualification: {name}"
+    if details.strip():
+        body += "\n" + details.strip()
+    await ticket(
+        i,
+        "certify",
+        body,
+        note="Staff: `/claim` to take this request, then `/schedule YYYY-MM-DD HH:MM` "
+        "(UTC) to book the assessment. `/transcript` exports an internal copy; "
+        "`/close` archives. IC/EC schedule; awarding stays with `/certify`.",
+    )
+
+
+@requestcert.autocomplete("certification")
+async def request_options(i, current: str):
+    return await cert_options(i, current)
+
+
+async def confirm_modal_user(i):
+    if i.guild_id != G or i.guild is None or i.guild.id != G:
+        raise Refuse("Use the intake panel inside the server.")
+    try:
+        m = await i.guild.fetch_member(i.user.id)
+    except (d.HTTPException, TimeoutError):
+        raise Refuse("Could not confirm your server membership. Try the panel again.")
+    check(
+        m.id == i.user.id and not m.bot,
+        "Could not confirm your server membership. Try the panel again.",
+    )
+
+
+async def guarded_modal(i, action):
+    try:
+        await confirm_modal_user(i)
+        if not i.response.is_done():
+            await i.response.defer(ephemeral=True)
+        await action()
+    except Exception as e:  # noqa: BLE001 - modal callbacks must not raise
+        await fail(i, e)
+
+
+async def open_modal(i, modal):
+    try:
+        if i.guild is None or i.guild.id != i.guild_id or i.guild.id != G:
+            raise Refuse("Use the intake panel inside the server.")
+        check(
+            INTAKE_LIMIT.allow(i.user.id),
+            "Please wait a minute before opening another form.",
+        )
+        await i.response.send_modal(modal)
+    except Exception as e:  # noqa: BLE001 - button callbacks must not raise
+        await fail(i, e)
+
+
+class ApplyModal(d.ui.Modal, title="Private application"):
+    def __init__(self, *, interest="", availability=""):
+        super().__init__()
+        self.interest = d.ui.TextInput(
+            label="Interests",
+            placeholder="Ships, roles, playstyle",
+            style=d.TextStyle.paragraph,
+            max_length=1200,
+            default=interest or None,
+        )
+        self.availability = d.ui.TextInput(
+            label="Availability (optional)",
+            placeholder="Days/times and timezone",
+            style=d.TextStyle.short,
+            max_length=200,
+            required=False,
+            default=availability or None,
+        )
+        self.add_item(self.interest)
+        self.add_item(self.availability)
+
+    async def on_submit(self, i):
+        async def action():
+            interest = self.interest.value.strip()
+            availability = self.availability.value.strip()
+            check(interest, "Enter your interests.")
+            details = (
+                f"Interest: {interest}\n"
+                f"Availability: {availability or 'not provided'}"
+            )
+            await ticket(i, "apply", details)
+
+        await guarded_modal(i, action)
+
+
+class ContractModal(d.ui.Modal, title="Private contract request"):
+    def __init__(self, *, service="", brief=""):
+        super().__init__()
+        self.service = d.ui.TextInput(
+            label="Service",
+            placeholder="escort, combat, medical or logistics",
+            style=d.TextStyle.short,
+            max_length=20,
+            default=service or None,
+        )
+        self.brief = d.ui.TextInput(
+            label="Brief",
+            placeholder="What do you need, where and when?",
+            style=d.TextStyle.paragraph,
+            max_length=1200,
+            default=brief or None,
+        )
+        self.add_item(self.service)
+        self.add_item(self.brief)
+
+    async def on_submit(self, i):
+        async def action():
+            service = self.service.value.strip().casefold()
+            brief = self.brief.value.strip()
+            check(
+                service in SERVICES,
+                "Choose escort, combat, medical or logistics.",
+            )
+            check(brief, "Enter a brief.")
+            await ticket(i, "contract", f"{service} • {brief}")
+
+        await guarded_modal(i, action)
+
+
+class ReportModal(d.ui.Modal, title="Confidential report (not anonymous)"):
+    def __init__(self, *, details=""):
+        super().__init__()
+        self.details = d.ui.TextInput(
+            label="Confidential - R-08+ will see this",
+            placeholder="What happened? Do not post this publicly.",
+            style=d.TextStyle.paragraph,
+            max_length=1200,
+            default=details or None,
+        )
+        self.add_item(self.details)
+
+    async def on_submit(self, i):
+        async def action():
+            details = self.details.value.strip()
+            check(details, "Enter report details.")
+            await ticket(i, "report", details)
+
+        await guarded_modal(i, action)
+
+
+class CertificationModal(d.ui.Modal, title="Certification request"):
+    def __init__(self, *, code="", details=""):
+        super().__init__()
+        self.code = d.ui.TextInput(
+            label="Qualification code",
+            placeholder="For example BCT",
+            style=d.TextStyle.short,
+            max_length=32,
+            default=code or None,
+        )
+        self.details = d.ui.TextInput(
+            label="Details (optional)",
+            style=d.TextStyle.paragraph,
+            max_length=900,
+            required=False,
+            default=details or None,
+        )
+        self.add_item(self.code)
+        self.add_item(self.details)
+
+    async def on_submit(self, i):
+        async def action():
+            await do_request_cert(i, self.code.value, self.details.value)
+
+        await guarded_modal(i, action)
+
+
+class ApplyPanel(d.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @d.ui.button(
+        label="Apply",
+        emoji="📝",
+        style=d.ButtonStyle.primary,
+        custom_id="nidc:intake:apply",
+    )
+    async def apply(self, i, _):
+        await open_modal(i, ApplyModal())
+
+
+class ContractPanel(d.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @d.ui.button(
+        label="Request contract",
+        emoji="📦",
+        style=d.ButtonStyle.primary,
+        custom_id="nidc:intake:contract",
+    )
+    async def contract(self, i, _):
+        await open_modal(i, ContractModal())
+
+
+class ReportPanel(d.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @d.ui.button(
+        label="Report",
+        emoji="🚨",
+        style=d.ButtonStyle.danger,
+        custom_id="nidc:intake:report",
+    )
+    async def report(self, i, _):
+        await open_modal(i, ReportModal())
+
+
+class CertificationPanel(d.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @d.ui.button(
+        label="Request certification",
+        emoji="🎓",
+        style=d.ButtonStyle.secondary,
+        custom_id="nidc:intake:certify",
+    )
+    async def certify(self, i, _):
+        await open_modal(i, CertificationModal())
+
+
+PANEL_TYPES = {
+    "apply": ApplyPanel,
+    "contract": ContractPanel,
+    "report": ReportPanel,
+    "certify": CertificationPanel,
+}
+
+PANEL_COPY = {
+    "apply": "**Apply to NIDC**\nPress **📝 Apply** to open a private form. "
+    "Staff and administrators will see your answers; public chat will not.",
+    "contract": "**Request a contract**\nPress **📦 Request contract** to open a "
+    "private form. Choose escort, combat, medical or logistics.",
+    "report": "**Confidential report**\nPress **🚨 Report** to open a private form. "
+    "This is identified, not anonymous, and visible to R-08+ and administrators.",
+    "certify": "**Request certification**\nPress **🎓 Request certification** to "
+    "open a private form for EC, IC or R-07+ staff.",
+}
+
+
+def panel(kind):
+    cls = PANEL_TYPES.get(kind)
+    if cls is None:
+        raise Refuse("Unknown intake panel.")
+    return cls()
+
+
+async def ticket_at(i, kinds=KINDS):
+    c = await i.guild.fetch_channel(i.channel_id)
+    t = parse_topic(getattr(c, "topic", None))
+    check(t is not None and t.kind in kinds, "Use this in a private ticket room.")
+    return c, t
+
+
+async def do_claim(i):
+    async with lock:
+        c, t = await ticket_at(i)
+        check(not t.closed, "This ticket is closed.")
+        m = await fresh(i)
+        check(
+            ids(m) & staff(t.kind) or m.guild_permissions.administrator,
+            "Ticket staff or an administrator only.",
+        )
+        if t.claim == m.id:
+            return await reply(i, "You already claimed this ticket.")
+        check(t.claim is None, "Already claimed by another staff member.")
+        await c.edit(topic=topic_for(t, claim=m.id), reason=f"Claimed by {m.id}")
+        v = await i.guild.fetch_channel(c.id)
+        check(parse_topic(v.topic).claim == m.id, "Claim was not persisted; verify the topic.")
+    await reply(i, "Claimed. Topic updated.")
+
+
+@command("Staff: claim this ticket. Persisted in the channel topic")
+async def claim(i):
+    await do_claim(i)
+
+
+async def do_release(i):
+    async with lock:
+        c, t = await ticket_at(i)
+        m = await fresh(i)
+        check(t.claim is not None, "This ticket is not claimed.")
+        check(
+            t.claim == m.id or m.guild_permissions.administrator,
+            "Only the claimer or an administrator can release.",
+        )
+        await c.edit(topic=topic_for(t, claim=None), reason=f"Released by {m.id}")
+        v = await i.guild.fetch_channel(c.id)
+        check(parse_topic(v.topic).claim is None, "Release was not persisted; verify the topic.")
+    await reply(i, "Released.")
+
+
+@command("Staff: release the claim on this ticket, or an administrator may clear it")
+async def release(i):
+    await do_release(i)
+
+
+class DecisionView(d.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @d.ui.button(
+        label="Accept application",
+        style=d.ButtonStyle.success,
+        custom_id="nidc:apply:accept",
+    )
+    async def accept(self, i, _):
+        await ensure(i)
+        try:
+            await do_decide(i, "accept")
+        except Exception as e:  # noqa: BLE001 - button callbacks must not raise
+            await fail(i, e)
+
+    @d.ui.button(
+        label="Decline",
+        style=d.ButtonStyle.danger,
+        custom_id="nidc:apply:decline",
+    )
+    async def decline(self, i, _):
+        await ensure(i)
+        try:
+            await do_decide(i, "decline")
+        except Exception as e:  # noqa: BLE001 - button callbacks must not raise
+            await fail(i, e)
+
+
+async def do_decide(i, decision):
+    check(decision in ("accept", "decline"))
+    async with lock:
+        c, t = await ticket_at(i, ("apply",))
+        check(not t.closed, "This application is closed.")
+        m = await fresh(i)
+        check(
+            ids(m) & staff("apply") or m.guild_permissions.administrator,
+            "R-07+ staff or an administrator only.",
+        )
+        check(t.owner != m.id, "You cannot decide your own application.")
+        check(t.decision is None, "This application is already resolved.")
+        target = await i.guild.fetch_member(t.owner)
+        check(not target.bot)
+        check(
+            not ids(target) & set(R.values()),
+            "Target already holds a rank; assign Recruit manually after review.",
+        )
+        if decision == "accept":
+            check(RECRUIT is not None, "Recruit role is not configured in server.json.")
+            role = safe_role(i.guild, RECRUIT)
+            check(role.id not in ids(target), "Target already has the Recruit role.")
+            line = f"{target.id} • application → {role.name}"
+            await audit(i, "Requested application accept " + line)
+            await target.add_roles(role, reason=f"Application approved by {m.id}")
+            check(
+                role.id in ids(await i.guild.fetch_member(target.id)),
+                "Recruit grant was not verified; inspect the member before retrying.",
+            )
+        await c.edit(topic=topic_for(t, decision=decision), reason=f"Application {decision} by {m.id}")
+        v = await i.guild.fetch_channel(c.id)
+        check(
+            parse_topic(v.topic).decision == decision,
+            "Decision was not persisted; verify the topic before retrying.",
+        )
+        if decision == "accept":
+            await audit(i, "Verified application accept " + line)
+    try:
+        delivered = await dispatch.status(target, i.guild.id, c.id, "application")
+    except (d.HTTPException, TimeoutError):
+        delivered = False
+    word = "Approved and Recruit granted." if decision == "accept" else "Declined."
+    await reply(i, word + ("" if delivered else " No DM delivered."))
+
+
+@command("R-07+: accept this application and grant the Recruit role")
+async def accept(i):
+    await do_decide(i, "accept")
+
+
+@command("R-07+: decline this application")
+async def decline(i):
+    await do_decide(i, "decline")
+
+
+def transcript_text(name, kind, owner, messages):
+    head = (
+        "NIDC ticket transcript (staff export)\n"
+        f"Channel: {name} • Kind: {kind} • Requester: {owner}\n"
+        f"Exported: {datetime.now(UTC):%Y-%m-%d %H:%M:%S} UTC\n"
+        "PARTIAL EXPORT: Discord may withhold member text/attachments without Message Content access.\n"
+        "At most 500 oldest messages. This is not a permanent backup; links may expire.\n"
+        "Contains private request content: share only with authorized staff.\n\n"
+    )
+    chunks = []
+    size = len(head.encode("utf8"))
+    count = 0
+    budget = MAX_BYTES - 128  # reserve room for the truncation notice
+    for m in messages:
+        count += 1
+        when = m.created_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+        body = " ".join(str(m.content).splitlines()).strip() or "(no text)"
+        if len(body) > MAX_LINE:
+            body = body[:MAX_LINE] + "…[clipped]"
+        line = f"[{when} UTC] {m.author.display_name} ({m.author.id}): {body}"
+        links = [r.url for r in getattr(m, "attachments", ())]
+        if links:
+            line += " | attachments: " + " ".join(links)
+        block = (line + "\n").encode("utf8")
+        if size + len(block) > budget:
+            chunks.append(f"[transcript truncated at output limit after {count - 1} messages]\n")
+            break
+        chunks.append(line + "\n")
+        size += len(block)
+    if not count:
+        chunks.append("(no messages)\n")
+    return head + "".join(chunks)
+
+
+async def do_transcript(i):
+    c, t = await ticket_at(i)
+    m = await fresh(i)
+    check(
+        ids(m) & staff(t.kind) or m.guild_permissions.administrator,
+        "Ticket staff only.",
+    )
+    await ensure(i)
+    messages = []
+    async for x in c.history(limit=MAX_MSGS, oldest_first=True):
+        messages.append(x)
+    text = transcript_text(c.name, t.kind, t.owner, messages)
+    f = d.File(BytesIO(text.encode("utf8")), filename=f"nidc-transcript-{c.name}.txt")
+    await i.followup.send(
+        content="Staff-only transcript. Not a permanent backup; attachment links may expire.",
+        file=f,
+        ephemeral=True,
+    )
+
+
+@command("Staff: receive an ephemeral text transcript of this private ticket")
+async def transcript(i):
+    await do_transcript(i)
+
+
+async def do_schedule(i, when):
+    async with lock:
+        c, t = await ticket_at(i, ("certify",))
+        check(not t.closed, "This request is closed.")
+        m = await fresh(i)
+        check(
+            can_schedule(ids(m)) or m.guild_permissions.administrator,
+            "EC, IC, R-07+ or an administrator only.",
+        )
+        at = utc(when)
+        await c.edit(
+            topic=topic_for(t, schedule=int(at.timestamp())),
+            reason=f"Assessment scheduled by {m.id}",
+        )
+        v = await i.guild.fetch_channel(c.id)
+        check(
+            parse_topic(v.topic).schedule == int(at.timestamp()),
+            "Schedule was not persisted; verify the topic before retrying.",
+        )
+        await c.send(
+            f"Assessment scheduled for **{at:%Y-%m-%d %H:%M} UTC** by {m.mention}. "
+            "This is a booking notice, not an award.",
+            suppress_embeds=True,
+        )
+    delivered = False
+    try:
+        who = await i.guild.fetch_member(t.owner)
+        delivered = await dispatch.status(who, i.guild.id, c.id, "certification request")
+    except (d.HTTPException, TimeoutError):
+        pass
+    await reply(
+        i,
+        f"Scheduled for {at:%Y-%m-%d %H:%M} UTC."
+        + ("" if delivered else " No DM delivered."),
+    )
+
+
+@command("Staff: book this certification assessment. Use YYYY-MM-DD HH:MM UTC")
+async def schedule(i, when: str):
+    await do_schedule(i, when)
+
+
 @command("Staff: archive the current intake room and remove requester access")
 async def close(i):
+    await do_close(i)
+
+
+async def do_close(i):
     async with lock:
-        c = await i.guild.fetch_channel(i.channel_id)
-        tag = (getattr(c, "topic", None) or "").split(":")
+        c, t = await ticket_at(i)
+        check(not t.closed and c.name.startswith(t.kind + "-"), "Not an open ticket.")
+        m = await fresh(i)
         check(
-            len(tag) == 3
-            and tag[0] == "nidc"
-            and tag[1] in ("apply", "contract", "report")
-            and c.name.startswith(tag[1] + "-")
+            ids(m) & staff(t.kind) or m.guild_permissions.administrator,
+            "Ticket staff or an administrator only.",
         )
-        check(
-            ids(await fresh(i)) & staff(tag[1])
-            or i.user.guild_permissions.administrator
+        requester = next(
+            (
+                x
+                for x in c.overwrites
+                if x.id == t.owner and not isinstance(x, d.Role)
+            ),
+            None,
         )
-        acl = ticket_acl(i.guild, i.guild.me, tag[1])
+        acl = ticket_acl(i.guild, i.guild.me, t.kind)
         await c.edit(
             overwrites=acl,
             topic="closed:" + c.topic,
@@ -223,13 +879,27 @@ async def close(i):
             reason=f"Closed by {i.user.id}",
         )
         v = await i.guild.fetch_channel(c.id)
+        vt = parse_topic(v.topic)
         check(
-            v.topic.startswith("closed:")
+            vt is not None
+            and vt.closed
             and not any(
-                x.id == int(tag[2]) and x.id != i.guild.me.id for x in v.overwrites
-            )
+                x.id == t.owner and x.id != i.guild.me.id for x in v.overwrites
+            ),
+            "Archive not verified; check the channel permissions.",
         )
-    await reply(i, "Archived for staff. Administrator and staff access still applies.")
+    delivered = False
+    if requester is not None:
+        try:
+            who = await i.guild.fetch_member(requester.id)
+            delivered = await dispatch.receipt(who, i.guild.id, c.id, t.kind, True)
+        except (d.HTTPException, TimeoutError):
+            pass
+    await reply(
+        i,
+        "Archived for staff. "
+        + ("Requester notified." if delivered else "No DM delivered."),
+    )
 
 
 def safe_role(g, rid):
@@ -373,7 +1043,12 @@ async def operation(i, title: ac.Range[str, 2, 90], start_utc: str):
         privacy_level=d.PrivacyLevel.guild_only,
     )
     v = await i.guild.fetch_scheduled_event(event.id)
-    await reply(i, v.url)
+    await reply(
+        i,
+        f"{v.url}\nReminders use Discord's native event notifications: "
+        "members select **Interested** on the event. The bot sends no custom "
+        "reminder DMs and needs no extra intents.",
+    )
 
 
 @command("Post an internal after-action summary. Do not include private details.")
