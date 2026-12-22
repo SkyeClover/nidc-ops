@@ -416,7 +416,7 @@ async def open_modal(i, modal):
 
 
 class ApplyModal(d.ui.Modal, title="Private application"):
-    def __init__(self, *, interest="", availability=""):
+    def __init__(self, *, interest="", availability="", playstyle=""):
         super().__init__()
         self.interest = d.ui.TextInput(
             label="RSI, experience & role interests",
@@ -433,8 +433,10 @@ class ApplyModal(d.ui.Modal, title="Private application"):
             required=False,
             default=availability or None,
         )
+        self.playstyle=d.ui.TextInput(label="Normal play, roleplay, or both?",placeholder="Normal gameplay / Roleplay / Both",max_length=80,default=playstyle or None,required=True)
         self.add_item(self.interest)
         self.add_item(self.availability)
+        self.add_item(self.playstyle)
 
     async def on_submit(self, i):
         async def action():
@@ -443,6 +445,7 @@ class ApplyModal(d.ui.Modal, title="Private application"):
             check(interest, "Enter your interests.")
             details = (
                 f"Interest: {interest}\n"
+                f"Play preference: {self.playstyle.value.strip() or 'not provided'}\n"
                 f"Availability: {availability or 'not provided'}"
             )
             await ticket(i, "apply", details)

@@ -550,6 +550,17 @@ class IntakePanels(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(i.response.modal)
         self.assertIn("server", (i.response.message or "").lower())
 
+    async def test_play_preference_question(self):
+        form=ops.ApplyModal(playstyle="Both")
+        self.assertIn("roleplay",form.playstyle.label)
+        self.assertTrue(form.playstyle.required)
+        g,ch,_,owner=setup(f"nidc:apply:{OWNER}")
+        i=Interaction(g,owner,ch)
+        form=ops.ApplyModal(interest="Medical",playstyle="Both")
+        with patch.object(ops,"ticket",new=AsyncMock()) as ticket:
+            await form.on_submit(i)
+        self.assertIn("Play preference: Both",ticket.await_args.args[2])
+
     async def test_application_copy(self):
         modal=ops.ApplyModal()
         self.assertIn("RSI",modal.interest.label)
