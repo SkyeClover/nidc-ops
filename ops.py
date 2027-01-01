@@ -295,7 +295,9 @@ async def ticket(i, kind, details, note=""):
     g = i.guild
     tag = f"nidc:{kind}:{i.user.id}"
     async with lock:
-        channels = await g.fetch_channels()
+        # Gateway cache, not fetch_channels(): discord.py rejects the whole listing
+        # when the server has a channel type it does not know, such as a server hub.
+        channels = g.text_channels
         existing = next(iter(open_tickets(channels, kind, i.user.id)), None)
         if existing:
             return await reply(i, f"Use your existing room {existing.mention}.")
@@ -396,7 +398,7 @@ async def guarded_modal(i, action):
     try:
         await confirm_modal_user(i)
         if not i.response.is_done():
-            await i.response.defer(ephemeral=True)
+            await i.response.defer(ephemeral=True, thinking=True)
         await action()
     except Exception as e:  # noqa: BLE001 - modal callbacks must not raise
         await fail(i, e)

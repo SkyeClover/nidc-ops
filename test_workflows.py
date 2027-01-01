@@ -650,6 +650,46 @@ class IntakePanels(unittest.IsolatedAsyncioTestCase):
         ticket.assert_not_awaited()
         self.assertIn("valid qualification", (i.edits[-1] or "").lower())
 
+    async def test_modal_replies_never_edit_the_public_panel(self):
+        # Without thinking=True Discord treats the panel message as the original
+        # response, so replies would overwrite it for everyone.
+        for modal in (
+            ops.ApplyModal(interest="x", playstyle="Both"),
+            ops.ContractModal(service="combat", brief="x"),
+            ops.ReportModal(details="x"),
+            ops.CertificationModal(code="BCT"),
+        ):
+            g, ch, _, owner = setup("")
+            i = Interaction(g, owner, ch)
+            with patch.object(ops, "ticket", new=AsyncMock()):
+                await modal.on_submit(i)
+            self.assertEqual(
+                i.response.defer_kwargs, {"ephemeral": True, "thinking": True}
+            )
+
+    async def test_ticket_opens_when_guild_has_unsupported_channel_type(self):
+        g, ch, _, owner = setup("")
+        g.text_channels = []
+        # discord.py rejects the whole listing if any channel type is unknown.
+        g.fetch_channels = AsyncMock(side_effect=ops.d.InvalidData("type 20"))
+        g.create_text_channel = AsyncMock(side_effect=RuntimeError("reached create"))
+        i = Interaction(g, owner, ch)
+        i.id = 88
+        with patch.object(ops, "ticket_acl", return_value={}):
+            with self.assertRaisesRegex(RuntimeError, "reached create"):
+                await ops.ticket(i, "apply", "x")
+
+    async def test_ticket_reuses_existing_open_room(self):
+        g, ch, _, owner = setup("")
+        room = Channel(g, 77, "apply-77", f"nidc:apply:{OWNER}")
+        g.text_channels = [room]
+        g.fetch_channels = AsyncMock(side_effect=ops.d.InvalidData("type 20"))
+        g.create_text_channel = AsyncMock()
+        i = Interaction(g, owner, ch)
+        await ops.ticket(i, "apply", "x")
+        g.create_text_channel.assert_not_awaited()
+        self.assertIn(room.mention, i.edits[-1])
+
     def test_rate_bucket_is_bounded_per_user(self):
         b = ops.Bucket(2, 10, max_users=2)
         self.assertTrue(b.allow("a", 0))
