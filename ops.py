@@ -10,6 +10,8 @@ import discord as d
 from discord import app_commands as ac
 
 import dispatch
+import missions
+from errors import Refuse
 from settings import load
 
 CONFIG, CERT, CODES, G, APP, TOKEN = load(__name__ == "__main__")
@@ -19,6 +21,7 @@ EC, IC = CODES["EC"], CODES["IC"]
 LOA = CONFIG["loa"]
 PINGS = CONFIG["pings"]
 RECRUIT = CONFIG.get("recruit")
+MISSIONS = CONFIG.get("missions")
 GRANTABLE = set(CERT) - {EC, IC}
 LOG, AAR, BRIDGE = (CONFIG["channels"][n] for n in ("log", "aar", "bridge"))
 KINDS = ("apply", "contract", "report", "certify")
@@ -28,8 +31,14 @@ MAX_BYTES = 200_000
 MAX_LINE = 2000
 
 
-class Refuse(Exception):
-    pass
+def intents_for(mission_config):
+    """Enable only the intents the optional mission feature needs."""
+    intents = d.Intents(guilds=True, dm_messages=True)
+    if mission_config:
+        intents.guild_messages = True
+        if mission_config.get("allow_plain_intake"):
+            intents.message_content = True
+    return intents
 
 
 def staff(kind):
@@ -192,6 +201,8 @@ class Bot(d.Client):
         self.add_view(DecisionView())
         for kind in ("apply", "contract", "report", "certify"):
             self.add_view(panel(kind))
+        if MISSIONS:
+            self.mission_service = missions.setup(self, MISSIONS)
         await tree.sync(guild=scope)
         synced = await tree.fetch_commands(guild=scope)
         check(
@@ -202,6 +213,16 @@ class Bot(d.Client):
         print("Verified command registration:", len(synced), flush=True)
 
     async def on_message(self, message):
+        if MISSIONS and message.guild is not None:
+            service = getattr(self, "mission_service", None)
+            if service is not None:
+                await missions.handle_message(
+                    message,
+                    self.get_guild(G),
+                    MISSIONS,
+                    service,
+                    self.user.id if self.user else APP,
+                )
         await dispatch.route(message, self.get_guild(G))
 
     async def on_ready(self):
@@ -221,12 +242,14 @@ class Tree(ac.CommandTree):
 
 
 client = Bot(
-    intents=d.Intents(guilds=True, dm_messages=True),
+    intents=intents_for(MISSIONS),
     activity=d.Game("Star Citizen | DM for help"),
     max_messages=None,
     allowed_mentions=d.AllowedMentions.none(),
 )
 tree = Tree(client)
+if MISSIONS:
+    missions.register_commands(tree, scope, MISSIONS)
 lock = asyncio.Lock()
 
 

@@ -1,9 +1,9 @@
 # NIDC Operations
 
 ### Dispatch and receipts
-`dispatch.py` handles member DMs only. Try `apply`, `contract`, `report`, `training`, `certification`, `notifications` or `help`. Matching uses unique visible channel names (see `DESKS`). No forwarding, ticket creation or staff replies via DM. Ticket open and close receipts are best effort, with no submission text. Generic status notices for applications and certification requests are also sent by DM when possible; they never include decision details. Test with a consenting member, including blocked DMs. Activity: Playing Star Citizen | DM for help. No privileged intents.
+`dispatch.py` handles member DMs only. Try `apply`, `contract`, `report`, `training`, `certification`, `notifications` or `help`. Matching uses unique visible channel names (see `DESKS`). No forwarding, ticket creation or staff replies via DM. Ticket open and close receipts are best effort, with no submission text. Generic status notices for applications and certification requests are also sent by DM when possible; they never include decision details. Test with a consenting member, including blocked DMs. Activity: Playing Star Citizen | DM for help. No privileged intents by default.
 
-Self-hosted Discord bot for one guild. Python 3.14 and discord.py. One outbound gateway connection; no subscription, web server, separate database or custom scheduler. This repository contains the bot only, not a guild provisioner. The checked-in IDs are deliberately invalid examples.
+Self-hosted Discord bot for one guild. Python 3.14 and discord.py. One outbound gateway connection; no subscription, web server or custom scheduler. The optional missions feature keeps a local SQLite file; nothing else needs a database. This repository contains the bot only, not a guild provisioner. The checked-in IDs are deliberately invalid examples.
 
 ## Owner setup
 
@@ -56,6 +56,17 @@ await channel.send(ops.PANEL_COPY["apply"], view=ops.panel("apply"))
 `ops.panel(kind)` returns the persistent view; `ops.PANEL_COPY[kind]` is safe public copy. The views are registered during `setup_hook`, so existing posts keep working after a restart. Suggested placement: Apply and Report in the recruitment desk, Request contract in the contract desk, Request certification in the certification desk. Channel names are deployment-specific; resolve the channel rather than hard-coding IDs.
 
 Panels do not bypass exposure rules. A modal checks fresh guild membership before submitting, defers ephemerally, and uses the existing per-user command limits plus a separate in-memory intake limit of three form opens per user per minute (bounded user table) because buttons bypass slash-command cooldowns.
+
+## Missions (optional)
+
+Missions are off unless `server.json` has a `missions` block. To enable them, copy the contents of `missions.example.json` into `server.json` under the key `"missions"`, replace **every** number with your own IDs (including the `audience_roles` keys), then restart. Invalid or incomplete blocks stop startup.
+
+- `control_channel`, `log_channel`, `headquarters_channel` and each route `channel` are private text channels. The bot refuses missing, public or unexpectedly shared channels and never creates them. It also needs Embed Links there. `audience_roles` lists the roles expected to view each channel. `headquarters_ping` is optional.
+- `command_roles` must be R-07+ ranks and `field_lead_roles` R-05+ ranks. Every division and subdivision in `mission_spec.py` needs a route with its `role` and `channel`.
+- `/mission` takes a labelled briefing and dispatches it to the control, headquarters and assigned division channels. `/missionstatus` shows one mission, `/missioncancel` cancels with a reason, and `/missionretry` reconciles copies that failed to post. Command roles can also mention the bot with a briefing in the control channel.
+- Briefing posts carry status buttons. Roles are checked again on every click.
+- Enabling missions adds the non-privileged guild messages intent. `allow_plain_intake` also accepts briefings without a mention and needs the privileged Message Content intent, so leave it `false` unless you enable that in the Developer Portal.
+- State is stored in `~/.local/share/nidc-ops/missions.sqlite3`. Set the `NIDC_MISSION_DB` environment variable of the bot process to move it; it must stay outside the source folder. Back it up yourself.
 
 ## Operation reminders
 

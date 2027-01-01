@@ -1,0 +1,80 @@
+{
+  "control_channel": 501,
+  "log_channel": 502,
+  "headquarters_channel": 503,
+  "headquarters_ping": 504,
+  "allow_plain_intake": false,
+  "audience_roles": {
+    "501": [
+      107
+    ],
+    "503": [
+      504
+    ],
+    "611": [
+      601
+    ]
+  },
+  "command_roles": [
+    107,
+    108,
+    109,
+    110
+  ],
+  "field_lead_roles": [
+    105,
+    106,
+    107,
+    108,
+    109,
+    110
+  ],
+  "routes": {
+    "Combat": {
+      "Strike Teams": {
+        "role": 601,
+        "channel": 611
+      },
+      "Armored Teams": {
+        "role": 602,
+        "channel": 612
+      },
+      "Troop Transport": {
+        "role": 603,
+        "channel": 613
+      },
+      "Fighter Pilots": {
+        "role": 604,
+        "channel": 614
+      }
+    },
+    "Medical": {
+      "Medical Response Team": {
+        "role": 621,
+        "channel": 631
+      },
+      "Search and Rescue": {
+        "role": 622,
+        "channel": 632
+      },
+      "Onboard Medics": {
+        "role": 623,
+        "channel": 633
+      }
+    },
+    "Logistics": {
+      "Supply & Transport": {
+        "role": 641,
+        "channel": 651
+      },
+      "Industrial Operations": {
+        "role": 642,
+        "channel": 652
+      },
+      "Merchants": {
+        "role": 643,
+        "channel": 653
+      }
+    }
+  }
+}
